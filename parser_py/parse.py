@@ -1040,12 +1040,54 @@ def ParseNegationExpression(s: HeritageAwareString):
   proposition = ParseNegation(s)
   if not proposition:
     return None
-  expression = {'call': proposition['predicate']}
-  return expression
+  # The usual form returns a predicate we wrap as an expression.
+  if 'predicate' in proposition:
+    return {'call': proposition['predicate']}
+  # If ParseNegation returned a conjunction (e.g., after De Morgan rewrite),
+  # convert it into an expression by conjoining component predicates.
+  if 'conjunction' in proposition:
+    conjuncts = proposition['conjunction']['conjunct']
+    exprs = []
+    for c in conjuncts:
+      if 'predicate' in c:
+        exprs.append({'call': c['predicate']})
+      else:
+        # Fallback: convert nested propositions to expressions recursively.
+        # This should be rare; primarily we expect predicates here.
+        sub_expr = ParseNegationExpression(HeritageAwareString(c.get('full_text', str(c))))
+        if not sub_expr:
+          # If we cannot sensibly convert, bail out to preserve error behavior.
+          return None
+        exprs.append(sub_expr)
+    def Conjoin(es):
+      if not es:
+        return None
+      if len(es) == 1:
+        return es[0]
+      left = es[0]
+      right = Conjoin(es[1:])
+      return {
+          'call': {
+              'predicate_name': '&&',
+              'record': {
+                  'field_value': [
+                      {'field': 'left', 'value': {'expression': left}},
+                      {'field': 'right', 'value': {'expression': right}}
+                  ]
+              }
+          }
+      }
+    return Conjoin(exprs)
+  return None
 
 
 def ParseNegation(s: HeritageAwareString):
-  """Parsing negation as IsNull(combine...) expression."""
+  """Parsing negation as IsNull(combine...) expression.
+
+  Also applies De Morgan for disjunctions:
+  ~(A | B) => (~A), (~B).
+  ~(A && B) => (~A), (~B).
+  """
   space_and_negated = Split(s, '~')
   if len(space_and_negated) == 1:
     return None
@@ -1053,9 +1095,47 @@ def ParseNegation(s: HeritageAwareString):
     raise ParsingException('Negation "~" is a unary operator.', s)
   _, negated = space_and_negated
   negated = Strip(negated)
-  # TODO: It so happened that body of the predicate has to be a
-  # conjunction. This should probably be simplified, any proposition
-  # should be allowed to be a body.
+
+  # If the negated part is an explicit disjunction, rewrite using De Morgan
+  # to avoid disjunction inside combine bodies which complicates SQL.
+  parsed_prop = None
+  try:
+    parsed_prop = ParseProposition(negated)
+  except ParsingException:
+    parsed_prop = None
+  if parsed_prop and 'disjunction' in parsed_prop:
+    def EnsureConjunction(x):
+      if 'conjunction' in x:
+        return x
+      return {'conjunction': {'conjunct': [x]}}
+    disj = parsed_prop['disjunction']['disjunct']
+    conjuncts = [NegationTree(s, EnsureConjunction(d)) for d in disj]
+    return {'conjunction': {'conjunct': conjuncts}}
+
+  # If the negated part is an expression-level conjunction (A && B),
+  # convert it to a proposition-level conjunction (A, B) before building
+  # the negation combine. This avoids having expression calls inside combine.
+  if parsed_prop and 'predicate' in parsed_prop and \
+     parsed_prop['predicate'].get('predicate_name') == '&&':
+    left_expr = None
+    right_expr = None
+    for fv in parsed_prop['predicate']['record']['field_value']:
+      if fv['field'] == 'left':
+        left_expr = fv['value']['expression']
+      elif fv['field'] == 'right':
+        right_expr = fv['value']['expression']
+    if left_expr and right_expr and 'call' in left_expr and 'call' in right_expr:
+      negated_proposition = {
+          'conjunction': {
+              'conjunct': [
+                  {'predicate': left_expr['call']},
+                  {'predicate': right_expr['call']}
+              ]
+          }
+      }
+      return NegationTree(s, negated_proposition)
+
+  # Default: treat as negation of a conjunction (possibly singleton).
   negated_proposition = {
       'conjunction': ParseConjunction(negated, allow_singleton=True)
   }
